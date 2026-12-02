@@ -1,7 +1,7 @@
 // lib/polyfill.mjs の穴埋めが効いているか（ネットワークを使わず、同じプロセスの中で 2 本つなぐ）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { offerPoolPatched, livePeerConnections, startLivePcLog, sweepStalePcs } from '../lib/polyfill.mjs';
+import { offerPoolPatched, livePeerConnections, proxyPeerConnection, startLivePcLog, sweepStalePcs } from '../lib/polyfill.mjs';
 
 test('trystero の作り置きの接続を減らす書き換えが効いている（trystero の版が変わると落ちる）', () => {
   assert.equal(offerPoolPatched, true);
@@ -129,6 +129,89 @@ test('rollback の後は localDescription の写しも null になる', async ()
   await a.setLocalDescription({ type: 'rollback' });
   assert.equal(a.localDescription, null);
   a.close();
+});
+
+// wrtc 風のフェイク：コンストラクタで description を configurable:false の
+// own プロパティとして定義し、getter が読み取り回数を数える。実 wrtc では
+// 読み取り回数を数えられないため、Proxy のトラップが本当に横取りしているかは
+// このフェイクで証明する（Issue #82 の教訓：getter が発火すること自体を検証する）。
+class FakeWrtcPc {
+  #secret = 'raw-this';
+  constructor() {
+    this.nativeLocalReads = 0;
+    this._local = null;
+    this.onicecandidate = null;
+    const self = this;
+    Object.defineProperties(this, {
+      localDescription: {
+        enumerable: true, configurable: false,
+        get() { self.nativeLocalReads++; return self._local; },
+      },
+    });
+  }
+  whoAmI() { return this; }
+  readSecret() { return this.#secret; }
+  applyLocal(desc) { this._local = desc; }
+}
+
+test('Proxy 越しの localDescription は写しを返し、ネイティブ getter を読まない', () => {
+  const raw = new FakeWrtcPc();
+  raw.applyLocal({ type: 'offer', sdp: 'native-sdp' });
+  // フェイクの健全性：生で読めばカウンタが増える（＝横取りに失敗すれば検出できる）
+  assert.equal(raw.localDescription.sdp, 'native-sdp');
+  assert.equal(raw.nativeLocalReads, 1);
+
+  // クラス側の写し読み取りを模した hooks（写しは「set 完了直後」に取ったもの）
+  const snapshot = { type: 'offer', sdp: 'snapshot-sdp' };
+  const wrapped = proxyPeerConnection(raw, {
+    local: () => ({ ...snapshot }),
+    remote: () => null,
+    guarded: () => null,
+  });
+  for (let i = 0; i < 50; i++) {
+    const d = wrapped.localDescription;
+    assert.equal(d.type, 'offer');
+    assert.equal(d.sdp, 'snapshot-sdp');   // ネイティブではなく写しが返る
+    d.sdp = 'corrupted';                    // 返した写しを書き換えても次に影響しない
+  }
+  assert.equal(raw.nativeLocalReads, 1);    // Proxy 越しでは1回も増えていない
+});
+
+test('Proxy 越しのメソッドは生のインスタンスを this にして動く', () => {
+  const raw = new FakeWrtcPc();
+  const wrapped = proxyPeerConnection(raw, { local: () => null, remote: () => null, guarded: () => null });
+  assert.equal(wrapped.whoAmI(), raw);            // this が生のインスタンス
+  assert.equal(wrapped.readSecret(), 'raw-this'); // private フィールドにも届く（this が Proxy だと例外になる）
+  assert.equal(wrapped.whoAmI, wrapped.whoAmI);   // bind したメソッドの同一性が保たれる
+  assert.equal(wrapped instanceof FakeWrtcPc, true);
+  assert.equal(wrapped.then, undefined);          // Promise と誤認されない
+});
+
+test('Proxy 越しのハンドラ代入は生のインスタンスに届き、同一性も保たれる', () => {
+  const raw = new FakeWrtcPc();
+  const wrapped = proxyPeerConnection(raw, { local: () => null, remote: () => null, guarded: () => null });
+  const handler = () => {};
+  wrapped.onicecandidate = handler;
+  assert.equal(raw.onicecandidate, handler);      // wrtc 内部が読む側（target）に書かれている
+  assert.equal(wrapped.onicecandidate, handler);  // 読み戻しても bind されず同じ関数が返る
+});
+
+test('Proxy のトラップは description 6種を対応する hooks へ振り分ける', () => {
+  const raw = new FakeWrtcPc();
+  const calls = [];
+  const wrapped = proxyPeerConnection(raw, {
+    local: () => { calls.push('local'); return null; },
+    remote: () => { calls.push('remote'); return null; },
+    guarded: prop => { calls.push(prop); return null; },
+  });
+  void wrapped.localDescription;
+  void wrapped.remoteDescription;
+  void wrapped.currentLocalDescription;
+  void wrapped.pendingLocalDescription;
+  void wrapped.currentRemoteDescription;
+  void wrapped.pendingRemoteDescription;
+  assert.deepEqual(calls, ['local', 'remote', 'currentLocalDescription', 'pendingLocalDescription', 'currentRemoteDescription', 'pendingRemoteDescription']);
+  assert.equal(raw.nativeLocalReads, 0);
 });
 
 test('閉じた接続の remoteDescription 系も null を返し、ネイティブ側を読まない', async () => {
